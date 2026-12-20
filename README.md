@@ -22,6 +22,8 @@ streamlit run streamlit_app.py --server.port 8501
 
 ## Streamlit Community Cloud
 
+[![Deploy to Streamlit](https://static.streamlit.io/badges/streamlit_badge_black_white.svg)](https://share.streamlit.io/deploy?repository=lmmm-ai/elec-control-assistant&branch=main&mainModule=streamlit_app.py)
+
 1. 将本仓库推送到 GitHub；
 2. 登录 <https://share.streamlit.io>，选择本仓库；
 3. Main file path 填 `streamlit_app.py`；
