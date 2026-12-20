@@ -1,0 +1,312 @@
+from __future__ import annotations
+
+import re
+from typing import Any
+
+from app import config, db, llm, prompts
+from app.kb import get_kb
+
+
+CITATION_RE = re.compile(r"\[(P\d+|S\d+|M\d+)\]")
+CITATION_ALIAS_RE = re.compile(r"\[citation\s*[:：]\s*([PSM]\d+)\]", re.IGNORECASE)
+MALFORMED_CITATION_RE = re.compile(r"\[[PSM][?？]")
+
+
+def _join_list(value: Any) -> str:
+    if isinstance(value, list):
+        return "；".join(str(x) for x in value)
+    return str(value or "")
+
+
+def format_problem(doc: dict[str, Any]) -> str:
+    return "\n".join(
+        [
+            f"[{doc['id']}] {doc.get('year', '')} {doc.get('title', '')}",
+            f"来源：{doc.get('source_url', '')}",
+            f"任务：{doc.get('task', '')}",
+            f"控制目标：{doc.get('control_target', '')}",
+            f"控制量：{_join_list(doc.get('controlled_variables'))}",
+            f"测量量：{_join_list(doc.get('measured_variables'))}",
+            f"硬指标：{_join_list(doc.get('hard_requirements'))}",
+            f"软指标：{_join_list(doc.get('soft_requirements'))}",
+            f"测试条件：{_join_list(doc.get('test_conditions'))}",
+            f"控制难点：{_join_list(doc.get('control_challenges'))}",
+            f"赛题原文：{(doc.get('full_text') or '')[:3500]}",
+        ]
+    )
+
+
+def focus_problem_text(text: str) -> str:
+    """Use the task/requirement section rather than the generic cover page."""
+
+    title = next((ln.strip().lstrip("# ").strip() for ln in text.splitlines() if ln.strip()), "")
+    match = re.search(r"(?:^|\n)\s*(?:#+\s*)?(?:一|1)\s*[、.．]?\s*任务", text)
+    body = text[match.start() :] if match else text
+    return (title + "\n" + body).strip()
+
+
+def format_scheme(doc: dict[str, Any]) -> str:
+    return "\n".join(
+        [
+            f"[{doc['id']}] {doc.get('name', '')}（{doc.get('category', '')}）",
+            f"适用：{doc.get('applicable', '')}",
+            f"结构：{doc.get('structure', '')}",
+            f"测量：{doc.get('measurement', '')}",
+            f"实现要点：{doc.get('implementation', '')}",
+            f"优点：{_join_list(doc.get('advantages'))}",
+            f"风险：{_join_list(doc.get('risks'))}",
+            f"关注指标：{', '.join(doc.get('metrics', []))}",
+        ]
+    )
+
+
+def format_metric(doc: dict[str, Any]) -> str:
+    return "\n".join(
+        [
+            f"[{doc['id']}] {doc.get('name', '')}",
+            f"定义：{doc.get('definition', '')}",
+            f"测量方法：{doc.get('measurement', '')}",
+            f"注意点：{doc.get('pitfalls', '')}",
+        ]
+    )
+
+
+def retrieve_context(
+    problem_text: str,
+    *,
+    use_kb: bool = True,
+    top_problems: int = 4,
+    top_schemes: int = 6,
+    top_metrics: int = 5,
+) -> dict[str, Any]:
+    kb = get_kb()
+    if not use_kb:
+        return {
+            "problems": [],
+            "schemes": [],
+            "metrics": [],
+            "context": "（本次未使用知识库）",
+            "sources": [],
+        }
+    query_text = focus_problem_text(problem_text)
+    query_vec = kb.embed_query(query_text)
+    problems = kb.search_problems(query_text, k=top_problems, query_vec=query_vec)
+    schemes = kb.search_schemes(query_text, k=top_schemes, query_vec=query_vec)
+    metrics = kb.search_metrics(query_text, k=top_metrics, query_vec=query_vec)
+    blocks = []
+    if problems:
+        blocks.append("## 相似往届控制类赛题\n" + "\n\n".join(format_problem(x) for x in problems))
+    if schemes:
+        blocks.append("## 控制方案卡片\n" + "\n\n".join(format_scheme(x) for x in schemes))
+    if metrics:
+        blocks.append("## 测试指标卡片\n" + "\n\n".join(format_metric(x) for x in metrics))
+    sources = []
+    for kind, docs in (("problem", problems), ("scheme", schemes), ("metric", metrics)):
+        for doc in docs:
+            sources.append(
+                {
+                    "type": kind,
+                    "id": doc["id"],
+                    "title": doc.get("title") or doc.get("name") or "",
+                    "year": doc.get("year"),
+                    "source_url": doc.get("source_url", ""),
+                    "score": doc.get("_score"),
+                }
+            )
+    return {
+        "problems": problems,
+        "schemes": schemes,
+        "metrics": metrics,
+        "context": "\n\n".join(blocks),
+        "sources": sources,
+    }
+
+
+def validate_citations(output: str, available_ids: set[str]) -> dict[str, Any]:
+    cited = list(dict.fromkeys(CITATION_RE.findall(output)))
+    available = sorted(available_ids)
+    return {
+        "cited": cited,
+        "available": available,
+        "invalid": [x for x in cited if x not in available_ids],
+        "has_citations": bool(cited),
+        "malformed": MALFORMED_CITATION_RE.findall(output),
+    }
+
+
+def analyze_problem(
+    problem_text: str,
+    *,
+    title: str | None = None,
+    model: str | None = None,
+    use_kb: bool = True,
+    save: bool = True,
+    meta: str = "ui",
+    top_problems: int = 4,
+    top_schemes: int = 6,
+    top_metrics: int = 5,
+) -> dict[str, Any]:
+    if not problem_text.strip():
+        raise ValueError("赛题文本为空，请先粘贴控制类赛题内容。")
+    kb = get_kb()
+    model_name = model or config.LLM_MODEL
+    retrieval = retrieve_context(
+        problem_text,
+        use_kb=use_kb,
+        top_problems=top_problems,
+        top_schemes=top_schemes,
+        top_metrics=top_metrics,
+    )
+    messages = prompts.build_messages(problem_text, retrieval["context"], kb.checklist)
+    result = llm.chat(messages, model=model_name, meta=meta, max_tokens=16000)
+    output = CITATION_ALIAS_RE.sub(r"[\1]", result["content"])
+    if not output.strip():
+        raise llm.LLMError("模型返回内容为空，可能是推理 token 用尽或接口异常，请重试或换用其他模型。")
+    available_ids = {s["id"] for s in retrieval["sources"]}
+    check = validate_citations(output, available_ids)
+    analysis = {
+        "output": output,
+        "sources": retrieval["sources"],
+        "retrieval": {
+            "problems": [
+                {"id": x["id"], "title": x.get("title"), "score": x.get("_score")}
+                for x in retrieval["problems"]
+            ],
+            "schemes": [
+                {"id": x["id"], "title": x.get("name"), "score": x.get("_score")}
+                for x in retrieval["schemes"]
+            ],
+            "metrics": [
+                {"id": x["id"], "title": x.get("name"), "score": x.get("_score")}
+                for x in retrieval["metrics"]
+            ],
+        },
+        "citation_check": check,
+        "model": model_name,
+        "use_kb": use_kb,
+        "prompt_version": prompts.PROMPT_VERSION,
+        "latency_ms": result.get("latency_ms", 0),
+        "usage": result.get("usage", {}),
+        "finish_reason": result.get("finish_reason"),
+    }
+    if save:
+        if not title:
+            first_line = next((ln.strip() for ln in problem_text.splitlines() if ln.strip()), "未命名分析")
+            title = first_line[:40]
+        analysis["record_id"] = db.save_analysis(
+            title=title,
+            problem_text=problem_text,
+            model=model_name,
+            prompt_version=prompts.PROMPT_VERSION,
+            use_kb=use_kb,
+            output=output,
+            sources=retrieval["sources"],
+            retrieval=analysis["retrieval"],
+            citation_check=check,
+            latency_ms=analysis["latency_ms"],
+            usage=analysis["usage"],
+        )
+    return analysis
+
+
+def follow_up(
+    *,
+    problem_text: str,
+    analysis_output: str,
+    history: list[tuple[str, str]],
+    question: str,
+    model: str,
+) -> dict[str, Any]:
+    if not question.strip():
+        raise ValueError("追问内容为空。")
+    messages = prompts.build_followup_messages(problem_text, analysis_output, history, question)
+    result = llm.chat(messages, model=model, meta="followup", max_tokens=5000)
+    return {
+        "answer": result["content"],
+        "model": model,
+        "latency_ms": result.get("latency_ms", 0),
+        "usage": result.get("usage", {}),
+        "finish_reason": result.get("finish_reason"),
+    }
+
+
+def compare_schemes(
+    *,
+    scheme_ids: list[str],
+    problem_id: str | None = None,
+    model: str | None = None,
+) -> dict[str, Any]:
+    kb = get_kb()
+    schemes = []
+    for sid in scheme_ids:
+        doc = kb.by_id(sid)
+        if doc and doc.get("id", "").startswith("S"):
+            schemes.append(doc)
+    if len(schemes) < 2:
+        raise ValueError("至少选择 2 个控制方案。")
+    problem = kb.by_id(problem_id) if problem_id else None
+    problem_text = problem.get("full_text", "") if problem else ""
+    metric_ids = []
+    for s in schemes:
+        metric_ids.extend(s.get("metrics", []))
+    metric_ids = list(dict.fromkeys(metric_ids))
+    metric_docs = [d for mid in metric_ids if (d := kb.by_id(mid))]
+    scheme_context = "\n\n".join(format_scheme(s) for s in schemes)
+    metric_context = "\n\n".join(format_metric(m) for m in metric_docs)
+    names = "；".join(f"{s['id']} {s.get('name', '')}" for s in schemes)
+    messages = prompts.build_compare_messages(problem_text, scheme_context, metric_context, names)
+    result = llm.chat(messages, model=model or config.LLM_MODEL, meta="compare", max_tokens=9000)
+    available_ids = {s["id"] for s in schemes} | {m["id"] for m in metric_docs}
+    if problem:
+        available_ids.add(problem["id"])
+    check = validate_citations(result["content"], available_ids)
+    sources = [
+        {"type": "scheme", "id": s["id"], "title": s.get("name", ""), "score": None}
+        for s in schemes
+    ] + [
+        {"type": "metric", "id": m["id"], "title": m.get("name", ""), "score": None}
+        for m in metric_docs
+    ]
+    if problem:
+        sources.insert(
+            0,
+            {
+                "type": "problem",
+                "id": problem["id"],
+                "title": problem.get("title", ""),
+                "source_url": problem.get("source_url", ""),
+                "score": None,
+            },
+        )
+    return {
+        "output": result["content"],
+        "model": model or config.LLM_MODEL,
+        "sources": sources,
+        "citation_check": check,
+        "latency_ms": result.get("latency_ms", 0),
+        "finish_reason": result.get("finish_reason"),
+        "usage": result.get("usage", {}),
+    }
+
+
+def analyze_external_problem(
+    problem_text: str,
+    *,
+    model: str | None = None,
+    meta: str = "external_experience",
+) -> dict[str, Any]:
+    """Experimental analysis for non-control-category electronic/embedded contests."""
+
+    if not problem_text.strip():
+        raise ValueError("题目文本为空。")
+    model_name = model or config.LLM_MODEL
+    messages = prompts.build_external_messages(problem_text)
+    result = llm.chat(messages, model=model_name, meta=meta, max_tokens=20000)
+    return {
+        "output": result["content"],
+        "model": model_name,
+        "latency_ms": result.get("latency_ms", 0),
+        "usage": result.get("usage", {}),
+        "finish_reason": result.get("finish_reason"),
+        "prompt_version": "external-v1",
+    }
