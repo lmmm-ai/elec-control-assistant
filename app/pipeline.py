@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import re
 from typing import Any
 
@@ -309,4 +310,243 @@ def analyze_external_problem(
         "usage": result.get("usage", {}),
         "finish_reason": result.get("finish_reason"),
         "prompt_version": "external-v1",
+    }
+
+
+def _parse_json_object(text: str) -> dict[str, Any]:
+    stripped = text.strip()
+    stripped = re.sub(r"^```(?:json)?\s*", "", stripped, flags=re.IGNORECASE)
+    stripped = re.sub(r"\s*```$", "", stripped)
+    try:
+        value = json.loads(stripped)
+    except json.JSONDecodeError:
+        match = re.search(r"\{.*\}", stripped, flags=re.S)
+        if not match:
+            raise ValueError("模型没有返回可解析的 JSON 对象。")
+        value = json.loads(match.group(0))
+    if not isinstance(value, dict):
+        raise ValueError("模型返回的 JSON 顶层不是对象。")
+    return value
+
+
+def _norm_text(text: str) -> str:
+    return re.sub(r"\s+", "", str(text or ""))
+
+
+def _clean_matrix(
+    matrix: dict[str, Any],
+    problem_text: str,
+    available_ids: set[str],
+) -> dict[str, Any]:
+    invalid_refs: set[str] = set()
+    requirements = matrix.get("requirements") if isinstance(matrix.get("requirements"), list) else []
+    tests = matrix.get("tests") if isinstance(matrix.get("tests"), list) else []
+    risks = matrix.get("risks") if isinstance(matrix.get("risks"), list) else []
+    summary = matrix.get("summary") if isinstance(matrix.get("summary"), dict) else {}
+
+    clean_requirements = []
+    for i, item in enumerate(requirements, 1):
+        if not isinstance(item, dict):
+            continue
+        schemes = [str(x) for x in item.get("schemes", []) if str(x) in available_ids and str(x).startswith("S")]
+        metrics = [str(x) for x in item.get("metrics", []) if str(x) in available_ids and str(x).startswith("M")]
+        for raw_id in list(item.get("schemes", [])) + list(item.get("metrics", [])):
+            if str(raw_id) not in available_ids:
+                invalid_refs.add(str(raw_id))
+        evidence = str(item.get("evidence", "") or "").strip()
+        status = str(item.get("status", "unverified")).lower()
+        if status not in {"covered", "partial", "unverified", "gap"}:
+            status = "unverified"
+        clean_requirements.append(
+            {
+                "id": str(item.get("id") or f"R{i}"),
+                "requirement": str(item.get("requirement", "") or ""),
+                "type": str(item.get("type", "unknown")).lower(),
+                "evidence": evidence,
+                "schemes": schemes,
+                "metrics": metrics,
+                "test": str(item.get("test", "") or ""),
+                "status": status,
+                "evidence_verified": bool(evidence and evidence != "原文未明确" and _norm_text(evidence) in _norm_text(problem_text)),
+            }
+        )
+
+    clean_tests = []
+    for i, item in enumerate(tests, 1):
+        if not isinstance(item, dict):
+            continue
+        clean_tests.append(
+            {
+                "id": str(item.get("id") or f"T{i}"),
+                "requirement_ids": [str(x) for x in item.get("requirement_ids", [])],
+                "purpose": str(item.get("purpose", "") or ""),
+                "condition": str(item.get("condition", "") or ""),
+                "measure": str(item.get("measure", "") or ""),
+                "pass_criteria": str(item.get("pass_criteria", "") or ""),
+                "status": str(item.get("status", "pending") or "pending"),
+            }
+        )
+
+    clean_risks = []
+    for i, item in enumerate(risks, 1):
+        if not isinstance(item, dict):
+            continue
+        severity = str(item.get("severity", "medium")).lower()
+        if severity not in {"high", "medium", "low"}:
+            severity = "medium"
+        clean_risks.append(
+            {
+                "id": str(item.get("id") or f"K{i}"),
+                "risk": str(item.get("risk", "") or ""),
+                "severity": severity,
+                "mitigation": str(item.get("mitigation", "") or ""),
+                "requirement_ids": [str(x) for x in item.get("requirement_ids", [])],
+            }
+        )
+
+    clean_summary = {
+        "recommended_scheme": str(summary.get("recommended_scheme", "") or ""),
+        "backup_scheme": str(summary.get("backup_scheme", "") or ""),
+        "confidence": str(summary.get("confidence", "medium")).lower(),
+        "top_risk": str(summary.get("top_risk", "") or ""),
+        "next_step": str(summary.get("next_step", "") or ""),
+        "key_uncertainties": [str(x) for x in summary.get("key_uncertainties", [])],
+    }
+    if clean_summary["confidence"] not in {"high", "medium", "low"}:
+        clean_summary["confidence"] = "medium"
+    return {
+        "summary": clean_summary,
+        "requirements": clean_requirements,
+        "tests": clean_tests,
+        "risks": clean_risks,
+        "invalid_refs": sorted(invalid_refs),
+    }
+
+
+def review_proposal(
+    problem_text: str,
+    proposal_text: str,
+    *,
+    title: str | None = None,
+    model: str | None = None,
+    use_kb: bool = True,
+    save: bool = True,
+    meta: str = "review",
+) -> dict[str, Any]:
+    if not problem_text.strip():
+        raise ValueError("赛题文本为空。")
+    if not proposal_text.strip():
+        raise ValueError("请先填写队伍方案草稿。")
+    kb = get_kb()
+    model_name = model or config.LLM_MODEL
+    retrieval = retrieve_context(problem_text, use_kb=use_kb)
+    messages = prompts.build_review_messages(
+        problem_text,
+        proposal_text,
+        retrieval["context"],
+        kb.checklist,
+    )
+    result = llm.chat(messages, model=model_name, meta=meta, max_tokens=16000)
+    output = CITATION_ALIAS_RE.sub(r"[\1]", result["content"])
+    if not output.strip():
+        raise llm.LLMError("评审结果为空，请重试或换用其他模型。")
+    available_ids = {s["id"] for s in retrieval["sources"]}
+    check = validate_citations(output, available_ids)
+    review = {
+        "output": output,
+        "problem_text": problem_text,
+        "proposal_text": proposal_text,
+        "sources": retrieval["sources"],
+        "citation_check": check,
+        "model": model_name,
+        "use_kb": use_kb,
+        "prompt_version": "review-v1",
+        "latency_ms": result.get("latency_ms", 0),
+        "usage": result.get("usage", {}),
+        "finish_reason": result.get("finish_reason"),
+    }
+    if save:
+        if not title:
+            first_line = next((ln.strip() for ln in problem_text.splitlines() if ln.strip()), "方案评审")
+            title = f"方案评审：{first_line[:36]}"
+        review["record_id"] = db.save_review(
+            title=title,
+            problem_text=problem_text,
+            proposal_text=proposal_text,
+            model=model_name,
+            prompt_version="review-v1",
+            use_kb=use_kb,
+            output=output,
+            sources=retrieval["sources"],
+            citation_check=check,
+            latency_ms=review["latency_ms"],
+            usage=review["usage"],
+        )
+    return review
+
+
+def extract_matrix(
+    problem_text: str,
+    analysis_output: str,
+    sources: list[dict[str, Any]] | None = None,
+    *,
+    analysis_id: int | None = None,
+    model: str | None = None,
+    save: bool = True,
+    meta: str = "matrix",
+) -> dict[str, Any]:
+    if not analysis_output.strip():
+        raise ValueError("已有分析结果为空。")
+    sources = sources or []
+    available_ids = {str(s.get("id")) for s in sources if s.get("id")}
+    model_name = model or config.LLM_MODEL
+    messages = prompts.build_matrix_messages(problem_text, analysis_output, sorted(available_ids))
+    result = llm.chat(messages, model=model_name, meta=meta, max_tokens=16000)
+    matrix = _clean_matrix(_parse_json_object(result["content"]), problem_text, available_ids)
+    if not matrix["requirements"]:
+        raise ValueError("追溯矩阵没有抽取到需求项，请重试。")
+    data = {
+        "matrix": matrix,
+        "analysis_id": analysis_id,
+        "sources": sources,
+        "available_ids": sorted(available_ids),
+        "model": model_name,
+        "prompt_version": "matrix-v1",
+        "latency_ms": result.get("latency_ms", 0),
+        "usage": result.get("usage", {}),
+        "finish_reason": result.get("finish_reason"),
+    }
+    if save and analysis_id:
+        data["matrix_record_id"] = db.save_matrix(
+            analysis_id=analysis_id,
+            model=model_name,
+            matrix=matrix,
+            latency_ms=data["latency_ms"],
+            usage=data["usage"],
+        )
+    return data
+
+
+def build_decision_brief(
+    problem_text: str,
+    analysis_output: str,
+    matrix: dict[str, Any],
+    *,
+    available_ids: set[str] | None = None,
+    model: str | None = None,
+    meta: str = "brief",
+) -> dict[str, Any]:
+    model_name = model or config.LLM_MODEL
+    messages = prompts.build_brief_messages(problem_text, analysis_output, matrix)
+    result = llm.chat(messages, model=model_name, meta=meta, max_tokens=5000)
+    output = CITATION_ALIAS_RE.sub(r"[\1]", result["content"])
+    check = validate_citations(output, available_ids or set())
+    return {
+        "output": output,
+        "model": model_name,
+        "prompt_version": "brief-v1",
+        "citation_check": check,
+        "latency_ms": result.get("latency_ms", 0),
+        "usage": result.get("usage", {}),
+        "finish_reason": result.get("finish_reason"),
     }
