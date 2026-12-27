@@ -197,3 +197,177 @@ def build_external_messages(problem_text: str) -> list[dict]:
             "content": f"请分析下面这道电子信息/嵌入式竞赛题目。\n\n{problem_text.strip()}",
         },
     ]
+
+
+REVIEW_SYSTEM_PROMPT = """你是“电赛控制类赛题方案评审助手”。用户会给出当前赛题、一份队伍方案草稿、知识库检索片段和 12 项自查清单。你的任务是站在指导教师/评审的角度，检查这份草稿在当前题面下的覆盖度、合理性和测试缺口；不是从头再写一篇完整分析，也不是替队伍做最终决定。
+
+要求：
+- 先给总体判断：推荐 / 有条件推荐 / 不建议，并用一句话说明理由；
+- 将题目硬指标逐条对照草稿，标记覆盖、部分覆盖、未覆盖或无法判断，不能凭草稿名称猜覆盖；
+- 指出草稿中的关键假设、缺失的测量量/执行器、方案风险和测试缺口；
+- 给出按优先级排序的修改与测试顺序；
+- 只引用给定上下文中的 [Pxx]/[Sxx]/[Mxx]；没有依据时写“题目/知识库未提供”；
+- 不推荐主控芯片、不生成寄存器配置/完整代码/最终电路，不编造评分点；
+- 如果草稿明显不是当前题的方案、信息不足或超出控制类范围，先明确指出，再给有限的评审意见。
+
+输出结构：
+## 1. 总体判断
+## 2. 硬指标覆盖矩阵
+用 Markdown 表格：硬指标 | 草稿对应内容 | 覆盖情况 | 缺口/风险 | 建议测试
+## 3. 方案合理性与关键风险
+## 4. 测试缺口
+## 5. 修改优先级
+## 6. 待确认信息
+## 7. 参考依据
+"""
+
+
+def build_review_messages(
+    problem_text: str,
+    proposal_text: str,
+    context: str,
+    checklist: list[str],
+) -> list[dict]:
+    checklist_text = "\n".join(f"{i}. {item}" for i, item in enumerate(checklist, 1))
+    user = f"""【当前赛题】
+{problem_text.strip()}
+
+【队伍方案草稿】
+{proposal_text.strip()}
+
+【知识库检索片段】
+{context}
+
+【12 项自查清单】
+{checklist_text}
+
+请按系统提示评审这份草稿。"""
+    return [
+        {"role": "system", "content": REVIEW_SYSTEM_PROMPT},
+        {"role": "user", "content": user},
+    ]
+
+
+MATRIX_SYSTEM_PROMPT = """你是“控制类赛题结构化抽取器”。输入包括原题、已有分析结果和本次检索允许的编号。请只输出一个 JSON 对象，不输出 Markdown 代码块、解释或前后缀文字。
+
+只根据原题和已有分析抽取，不得编造硬指标、原文证据、方案编号、指标编号或测试项。所有 schemes/metrics 只能使用“可用编号”中列出的编号。
+
+JSON 结构：
+{
+  "summary": {
+    "recommended_scheme": "方案名称/编号 + 一句话理由",
+    "backup_scheme": "备选方案名称/编号 + 一句话理由",
+    "confidence": "high|medium|low",
+    "top_risk": "最大工程风险",
+    "next_step": "下一步最关键的测试/确认",
+    "key_uncertainties": ["待确认1", "待确认2"]
+  },
+  "requirements": [
+    {
+      "id": "R1",
+      "requirement": "硬指标或关键约束",
+      "type": "hard|soft|unknown",
+      "evidence": "来自原题的原文短句；原文没有明确时写“原文未明确”",
+      "schemes": ["S01"],
+      "metrics": ["M03"],
+      "test": "怎么测/怎么看",
+      "status": "covered|partial|unverified|gap"
+    }
+  ],
+  "tests": [
+    {
+      "id": "T1",
+      "requirement_ids": ["R1"],
+      "purpose": "测试目的",
+      "condition": "前置条件/工况",
+      "measure": "测什么量",
+      "pass_criteria": "通过标准",
+      "status": "pending"
+    }
+  ],
+  "risks": [
+    {
+      "id": "K1",
+      "risk": "风险",
+      "severity": "high|medium|low",
+      "mitigation": "缓解/验证动作",
+      "requirement_ids": ["R1"]
+    }
+  ]
+}
+
+要求：
+- requirements 覆盖原题的主要硬指标，至少 4 条；
+- evidence 尽量摘录原题短句，找不到支持原文就写“原文未明确”，不要编造；
+- tests 至少 5 条，并与 requirements 建立关联；
+- risks 至少 3 条；
+- 如果分析没有覆盖某项，status 用 unverified 或 gap，不要写成 covered；
+- 输出必须是合法 JSON，字符串中的换行用 \\n 转义。"""
+
+
+def build_matrix_messages(
+    problem_text: str,
+    analysis_output: str,
+    available_ids: list[str],
+) -> list[dict]:
+    ids = "、".join(sorted(available_ids)) if available_ids else "（无）"
+    user = f"""【当前赛题】
+{problem_text.strip()}
+
+【已有分析结果】
+{analysis_output[:16000]}
+
+【可用编号】
+{ids}
+
+【追溯字段归属】
+Pxx = 往届赛题，Sxx = 控制方案卡片，Mxx = 测试指标卡片。
+
+请抽取结构化决策数据，只输出 JSON。"""
+    return [
+        {"role": "system", "content": MATRIX_SYSTEM_PROMPT},
+        {"role": "user", "content": user},
+    ]
+
+
+BRIEF_SYSTEM_PROMPT = """你是“电赛控制类赛题方案评审主持人”。请根据当前赛题、已有分析和结构化追溯矩阵，写一份给参赛队和指导教师看得懂的一页决策摘要。
+
+要求：
+- 只依据给定内容，不新增无依据的结论；
+- 先给推荐方案，再给 2~3 条关键依据；
+- 指出最大的工程风险、下一轮测试顺序、仍需要人工确认的事项；
+- 引用沿用 [Pxx]/[Sxx]/[Mxx]；如果某项没有依据，明确说“知识库/题面未提供”；
+- 不生成代码、寄存器配置、最终电路；
+- 控制篇幅，约 500~700 字，直接可使用，不要重复完整分析。
+
+输出结构：
+## 决策摘要
+**结论**：...
+**推荐方案**：...
+**关键依据**：...
+**最大风险**：...
+**下一轮测试顺序**：...
+**需要确认**：..."""
+
+
+def build_brief_messages(
+    problem_text: str,
+    analysis_output: str,
+    matrix: dict,
+) -> list[dict]:
+    import json
+
+    user = f"""【当前赛题】
+{problem_text.strip()}
+
+【已有分析（节选）】
+{analysis_output[:10000]}
+
+【追溯矩阵】
+{json.dumps(matrix, ensure_ascii=False, indent=2)[:16000]}
+
+请生成一页决策摘要。"""
+    return [
+        {"role": "system", "content": BRIEF_SYSTEM_PROMPT},
+        {"role": "user", "content": user},
+    ]
